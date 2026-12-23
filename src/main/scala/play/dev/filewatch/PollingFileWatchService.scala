@@ -5,8 +5,15 @@
 package play.dev.filewatch
 
 import java.io.File
+import java.io.IOException
+import java.nio.file.FileVisitResult
+import java.nio.file.Files
+import java.nio.file.NoSuchFileException
+import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.attribute.BasicFileAttributes
 
-import better.files.{ File => ScalaFile, _ }
+import better.files.{ File => ScalaFile }
 
 import annotation.tailrec
 
@@ -14,6 +21,33 @@ import annotation.tailrec
  * A polling Play watch service. Polls in the background.
  */
 class PollingFileWatchService(val pollDelayMillis: Int) extends FileWatchService {
+
+  private def listRecursively(file: File): Iterator[ScalaFile] = {
+    val root  = file.toPath
+    val paths = Set.newBuilder[ScalaFile]
+    Files.walkFileTree(
+      root,
+      new SimpleFileVisitor[Path] {
+        override def preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult =
+          visitFile(dir, attrs)
+
+        override def visitFile(path: Path, attrs: BasicFileAttributes): FileVisitResult = {
+          if (path != root) paths += ScalaFile(path)
+          FileVisitResult.CONTINUE
+        }
+
+        override def postVisitDirectory(dir: Path, error: IOException): FileVisitResult =
+          if (error == null) FileVisitResult.CONTINUE else visitFileFailed(dir, error)
+
+        override def visitFileFailed(path: Path, error: IOException): FileVisitResult = error match {
+          // A file can disappear while we walk the directory.
+          case _: NoSuchFileException => FileVisitResult.CONTINUE
+          case _                      => super.visitFileFailed(path, error)
+        }
+      }
+    )
+    paths.result().iterator
+  }
 
   def watch(filesToWatch: Seq[File], onChange: () => Unit) = {
 
@@ -25,7 +59,7 @@ class PollingFileWatchService(val pollDelayMillis: Int) extends FileWatchService
           var state = WatchState.empty
           while (!stopped) {
             val (triggered, newState) = SourceModificationWatch
-              .watch(() => filesToWatch.iterator.flatMap(_.toScala.listRecursively), pollDelayMillis, state)(stopped)
+              .watch(() => filesToWatch.iterator.flatMap(listRecursively), pollDelayMillis, state)(stopped)
             if (triggered) onChange()
             state = newState
           }
@@ -48,22 +82,24 @@ class PollingFileWatchService(val pollDelayMillis: Int) extends FileWatchService
 object SourceModificationWatch {
   type PathFinder = () => Iterator[ScalaFile]
 
-  private def listFiles(sourcesFinder: PathFinder): Set[ScalaFile] = sourcesFinder().toSet
-
-  private def findLastModifiedTime(files: Set[ScalaFile]): Long = {
-    if (files.nonEmpty) files.maxBy(_.lastModifiedTime).lastModifiedTime.toEpochMilli
-    else 0L
-  }
-
   @tailrec def watch(sourcesFinder: PathFinder, pollDelayMillis: Int, state: WatchState)(
       terminationCondition: => Boolean
   ): (Boolean, WatchState) = {
     import state._
 
-    val filesToWatch = listFiles(sourcesFinder)
-
-    val sourceFilesPath: Set[String] = filesToWatch.map(_.toJava.getCanonicalPath)
-    val lastModifiedTime             = findLastModifiedTime(filesToWatch)
+    val paths            = Set.newBuilder[String]
+    var lastModifiedTime = 0L
+    sourcesFinder().foreach { file =>
+      try {
+        val modified = file.lastModifiedTime.toEpochMilli
+        paths += file.toJava.getCanonicalPath
+        lastModifiedTime = math.max(lastModifiedTime, modified)
+      } catch {
+        // An atomic save can move a temporary file away after the directory scan.
+        case _: NoSuchFileException => ()
+      }
+    }
+    val sourceFilesPath = paths.result()
 
     val sourcesModified =
       lastModifiedTime > lastCallbackCallTime ||
