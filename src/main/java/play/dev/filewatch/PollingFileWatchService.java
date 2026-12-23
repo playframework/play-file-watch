@@ -6,10 +6,13 @@ package play.dev.filewatch;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
-import java.util.stream.Collectors;
-import java.util.stream.StreamSupport;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.util.HashSet;
 
 /** A polling Play watch service. Polls in the background. */
 public class PollingFileWatchService implements FileWatchService {
@@ -22,17 +25,47 @@ public class PollingFileWatchService implements FileWatchService {
   }
 
   private static Iterable<File> listRecursively(Iterable<File> files) {
-    return StreamSupport.stream(files.spliterator(), false)
-        .flatMap(
-            file -> {
-              try {
-                return Files.walk(file.toPath()).filter(path -> !path.equals(file.toPath()));
-              } catch (IOException e) {
-                throw new RuntimeException(e);
+    var paths = new HashSet<File>();
+    for (var file : files) {
+      var root = file.toPath();
+      try {
+        Files.walkFileTree(
+            root,
+            new SimpleFileVisitor<>() {
+              @Override
+              public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
+                return visitFile(dir, attrs);
               }
-            })
-        .map(Path::toFile)
-        .collect(Collectors.toList());
+
+              @Override
+              public FileVisitResult visitFile(Path path, BasicFileAttributes attrs) {
+                if (!path.equals(root)) {
+                  paths.add(path.toFile());
+                }
+                return FileVisitResult.CONTINUE;
+              }
+
+              @Override
+              public FileVisitResult postVisitDirectory(Path dir, IOException error)
+                  throws IOException {
+                return error == null ? FileVisitResult.CONTINUE : visitFileFailed(dir, error);
+              }
+
+              @Override
+              public FileVisitResult visitFileFailed(Path path, IOException error)
+                  throws IOException {
+                // A file can disappear while we walk the directory.
+                if (error instanceof NoSuchFileException) {
+                  return FileVisitResult.CONTINUE;
+                }
+                return super.visitFileFailed(path, error);
+              }
+            });
+      } catch (IOException e) {
+        throw new RuntimeException(e);
+      }
+    }
+    return paths;
   }
 
   @Override
