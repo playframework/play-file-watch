@@ -7,6 +7,8 @@ package play.dev.filewatch
 import better.files._
 import org.specs2.mutable.Specification
 
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import scala.concurrent.duration._
 
 class JavaFileWatchServiceSpec extends FileWatchServiceSpec {
@@ -43,6 +45,26 @@ class MacFileWatchServiceHashCheckDisabledSpec extends FileWatchServiceSpec {
 
 class PollingFileWatchServiceSpec extends FileWatchServiceSpec {
   override def watchService: FileWatchService = FileWatchService.polling(200)
+
+  "The polling service" should {
+    "ignore a temporary file moved away after listing the directory" in withTempDir { dir =>
+      val target = (dir / "some.css").write("original")
+      val temp   = (dir / "some.css.tmp").write("changed")
+      val listed = List(temp, target)
+
+      Files.move(temp.path, target.path, StandardCopyOption.REPLACE_EXISTING)
+
+      val (_, state) = SourceModificationWatch.watch(() => listed.iterator, 0, WatchState.empty)(true)
+      state.previousFiles must_== Set(target.toJava.getCanonicalPath)
+    }
+
+    "watch the other directories when one is missing" in withTempDir { dir =>
+      watchFiles(dir / "missing", dir) {
+        (dir / "test").write("new file")
+        assertChanged()
+      }
+    }
+  }
 }
 
 object FileWatchServiceSpecLoggerProxy extends LoggerProxy {
@@ -61,7 +83,7 @@ abstract class FileWatchServiceSpec extends Specification {
 
   def watchService: FileWatchService
 
-  private def withTempDir[T](block: File => T): T = {
+  protected def withTempDir[T](block: File => T): T = {
     val baseDir = File.newTemporaryDirectory("file-watch-service")
     try {
       block(baseDir)
@@ -85,7 +107,7 @@ abstract class FileWatchServiceSpec extends Specification {
     changed = true
   }
 
-  private def assertChanged() = {
+  protected def assertChanged() = {
     val deadline = 5.seconds.fromNow
     while (!changed) {
       if (deadline.isOverdue()) {
@@ -97,7 +119,7 @@ abstract class FileWatchServiceSpec extends Specification {
     ok
   }
 
-  private def watchFiles[T](files: File*)(block: => T): T = {
+  protected def watchFiles[T](files: File*)(block: => T): T = {
     val watcher = watchService.watch(files.map(_.toJava), () => reportChange())
     reset()
     try {
