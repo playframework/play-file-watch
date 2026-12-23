@@ -7,40 +7,13 @@ package play.dev.filewatch;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
-import java.util.Comparator;
-import java.util.Objects;
-import java.util.Set;
+import java.nio.file.NoSuchFileException;
+import java.util.HashSet;
 import java.util.function.Supplier;
-import java.util.stream.Collectors;
-import java.util.stream.StreamSupport;
 
 public final class SourceModificationWatch {
 
   private SourceModificationWatch() {}
-
-  private static Set<File> listFiles(Supplier<Iterable<File>> sourcesFinder) {
-    return StreamSupport.stream(sourcesFinder.get().spliterator(), false)
-        .collect(Collectors.toSet());
-  }
-
-  private static long findLastModifiedTime(File file) {
-    try {
-      return Files.getLastModifiedTime(file.toPath()).toInstant().toEpochMilli();
-    } catch (IOException e) {
-      throw new RuntimeException(e);
-    }
-  }
-
-  private static long findLastModifiedTime(Set<File> files) {
-    if (!files.isEmpty()) {
-      return files.stream()
-          .max(Comparator.comparingLong(SourceModificationWatch::findLastModifiedTime))
-          .map(SourceModificationWatch::findLastModifiedTime)
-          .get();
-    } else {
-      return 0L;
-    }
-  }
 
   public static class Result {
     private final boolean triggered;
@@ -67,21 +40,19 @@ public final class SourceModificationWatch {
       WatchState state,
       final Supplier<Boolean> terminationCondition) {
     while (true) {
-      var filesToWatch = listFiles(sourcesFinder);
-
-      var sourceFilesPath =
-          filesToWatch.stream()
-              .map(
-                  file -> {
-                    try {
-                      return file.getCanonicalPath();
-                    } catch (IOException e) {
-                      throw new RuntimeException(e);
-                    }
-                  })
-              .filter(Objects::nonNull)
-              .collect(Collectors.toSet());
-      var lastModifiedTime = findLastModifiedTime(filesToWatch);
+      var sourceFilesPath = new HashSet<String>();
+      long lastModifiedTime = 0L;
+      for (var file : sourcesFinder.get()) {
+        try {
+          var modified = Files.getLastModifiedTime(file.toPath()).toMillis();
+          sourceFilesPath.add(file.getCanonicalPath());
+          lastModifiedTime = Math.max(lastModifiedTime, modified);
+        } catch (NoSuchFileException ignored) {
+          // An atomic save can move a temporary file away after the directory scan.
+        } catch (IOException e) {
+          throw new RuntimeException(e);
+        }
+      }
 
       var sourcesModified =
           lastModifiedTime > state.getLastCallbackCallTime()
